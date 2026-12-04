@@ -141,7 +141,9 @@ function weekStart(dt = new Date()) {   // Monday of this week, e.g. "2026-11-02
   return `${mon.getFullYear()}-${p(mon.getMonth() + 1)}-${p(mon.getDate())}`;
 }
 // Box → days until the item comes back. Box 0 = got it wrong (due right away).
-const INTERVALS = [0, 1, 3, 7, 14, 30];
+// The 60- and 120-day steps let well-known words fade into the background instead of coming back monthly forever.
+const INTERVALS = [0, 1, 3, 7, 14, 30, 60, 120];
+const MAX_BOX = INTERVALS.length - 1;
 
 function reviewKey() { return "cz_review_" + State.name.trim().toLowerCase(); }
 function saveReviewLocal() {
@@ -151,14 +153,22 @@ function loadReviewLocal() {
   try { return JSON.parse(localStorage.getItem(reviewKey()) || "{}") || {}; } catch (e) { return {}; }
 }
 // Record how an answer went, so the item comes back at the right time.
+// Fields: b = box (0 = mistake), d = day it is due, w = times wrong,
+//         c = day it was first learned (newest first when the daily list is full),
+//         l = last day it was reviewed while due (this is what counts toward today's goal).
 function recordResult(id, correct) {
   const today = dayNumber(), r = State.review[id];
+  const wasDue = !!r && r.d <= today;
+  const keep = r && r.c != null ? { c: r.c } : {};
   if (correct) {
-    if (!r) State.review[id] = { b: 1, d: today + INTERVALS[1], w: 0 };
-    else if (r.d <= today) { const b = Math.min((r.b || 0) + 1, 5); State.review[id] = { b, d: today + INTERVALS[b], w: r.w || 0 }; }
+    if (!r) State.review[id] = { b: 1, d: today + INTERVALS[1], w: 0, c: today };
+    else if (wasDue) {
+      const b = Math.min((r.b || 0) + 1, MAX_BOX);
+      State.review[id] = { b, d: today + INTERVALS[b], w: r.w || 0, l: today, ...keep };
+    }
     // answered again before it was due: keep its schedule
   } else {
-    State.review[id] = { b: 0, d: today, w: ((r && r.w) || 0) + 1 };
+    State.review[id] = { b: 0, d: today, w: ((r && r.w) || 0) + 1, l: wasDue ? today : (r && r.l), ...(r ? keep : { c: today }) };
   }
   saveReviewLocal();
 }
@@ -173,12 +183,93 @@ function seedLegacyReview() {
     State.review[id] = { b: 1, d: today + 1 + (h % 14), w: 0 };
   }
 }
+// A word is "tracked" once the app has scheduled it itself: learned or reviewed since Review existed, or ever answered
+// wrong. Everything else is the older backlog: words learned before Review existed that haven't been reviewed yet.
+function isTracked(r) { return r.c != null || r.l != null || r.b === 0 || r.b >= 2 || (r.w || 0) > 0; }
+
+// Everything that is due, in the order it should be asked:
+//   mistakes first, then tracked words, each by due date (oldest first), then lowest box, then newest-learned, then id.
+//   The older backlog is mixed in as every 4th item, so it also moves forward when you stop before the end of the list.
+// (Testing showed that "lowest box first" leaves newly learned words waiting about a month for their first review,
+//  and that without a share for the backlog it would sit untouched for months.)
 function dueIds() {
   const today = dayNumber();
-  return Object.entries(State.review)
-    .filter(([id, r]) => r.d <= today && ITEM_BY_ID.has(id))
-    .sort((a, b) => (a[1].b - b[1].b) || (a[1].d - b[1].d))
-    .map(([id]) => id);
+  const rows = Object.entries(State.review).filter(([id, r]) => r.d <= today && ITEM_BY_ID.has(id));
+  const cmp = ([ia, a], [ib, b]) =>
+    ((a.b === 0 ? 0 : 1) - (b.b === 0 ? 0 : 1)) || (a.d - b.d) || (a.b - b.b) ||
+    ((b.c || 0) - (a.c || 0)) || (ia < ib ? -1 : ia > ib ? 1 : 0);
+  const T = rows.filter(([, r]) => isTracked(r)).sort(cmp), G = rows.filter(([, r]) => !isTracked(r)).sort(cmp);
+  const out = []; let t = 0, g = 0;
+  while (t < T.length || g < G.length) {
+    if (out.length % 4 === 3 && g < G.length) out.push(G[g++]);
+    else if (t < T.length) out.push(T[t++]);
+    else out.push(G[g++]);
+  }
+  return out.map(([id]) => id);
+}
+
+// ---------- Daily review goal ----------
+// Review serves at most `goal` items a day (default 20). Everything else waits in line and is spread over the coming
+// days, so the list never piles up — even after a holiday. Nothing is deleted and every word keeps its box.
+const REVIEW_GOALS = [10, 20, 30, 50];
+const ROUND_SIZE = 10;       // questions per Review round
+function reviewGoal() {
+  const g = +localStorage.getItem("cz_review_goal");
+  return REVIEW_GOALS.includes(g) ? g : 20;
+}
+function setReviewGoal(g) {
+  try { localStorage.setItem("cz_review_goal", String(g)); } catch (e) { /* storage blocked: ignore */ }
+}
+// Counted from the review data itself (field l), so it is the same on every device.
+function reviewDoneToday() {
+  const t = dayNumber(); let n = 0;
+  for (const [id, r] of Object.entries(State.review)) if (r.l === t && ITEM_BY_ID.has(id)) n++;
+  return n;
+}
+function reviewRemaining() { return Math.max(0, reviewGoal() - reviewDoneToday()); }
+function todaysBatch() { return dueIds().slice(0, reviewRemaining()); }
+
+// If more than `goal` items are due, the first `goal` stay due and the rest move to tomorrow and the days after
+// (goal per day). Only changes data when there is overflow, so running it again does nothing.
+// A quarter of the list is kept for the older backlog; the rest goes to tracked words (mistakes, new and recent ones).
+function rebalanceReview() {
+  const cap = reviewGoal(), today = dayNumber();
+  const due = dueIds();
+  if (due.length <= cap) return false;
+  const reserve = Math.floor(cap / 4);
+  const tracked = due.filter(id => isTracked(State.review[id])), backlog = due.filter(id => !isTracked(State.review[id]));
+  const keep = new Set(tracked.slice(0, cap - reserve));
+  for (const id of backlog) { if (keep.size >= cap) break; keep.add(id); }
+  for (const id of tracked) { if (keep.size >= cap) break; keep.add(id); }      // backlog ran out → tracked words use the room
+  due.filter(id => !keep.has(id)).forEach((id, i) => { State.review[id].d = today + 1 + Math.floor(i / cap); });
+  saveReviewLocal();
+  apiScore(null, 0);         // save the new schedule online (no points)
+  return true;
+}
+
+// "Review 10 more": take items that are already due, then pull the next ones forward from the future.
+function extraReviewIds(n) {
+  const ids = dueIds().slice(0, n), today = dayNumber(), have = new Set(ids);
+  if (ids.length < n) {
+    const pulled = Object.entries(State.review)
+      .filter(([id, r]) => r.d > today && ITEM_BY_ID.has(id) && !have.has(id))
+      .sort(([ia, a], [ib, b]) => (a.d - b.d) || (a.b - b.b) || (ia < ib ? -1 : 1))
+      .slice(0, n - ids.length);
+    pulled.forEach(([id, r]) => { r.d = today; ids.push(id); });
+    if (pulled.length) { saveReviewLocal(); apiScore(null, 0); }
+  }
+  return ids;
+}
+
+function reviewSummary() {
+  const goal = reviewGoal(), done = reviewDoneToday(), n = todaysBatch().length;
+  return {
+    n, goal, done,
+    sub: n ? `${n} item${n === 1 ? "" : "s"} to review today${done ? ` · ${done}/${goal} done` : ""}`
+           : done >= goal ? `Daily goal done 🎉 (${done}/${goal})` : "All caught up ✨",
+    go: n ? "Start ▶" : "",
+    tile: n ? `${n} due today` : (done >= goal ? "goal done 🎉" : "all caught up")
+  };
 }
 
 // Optional database columns (review, week_points, week_start) are added by a one-time SQL step.
@@ -555,7 +646,8 @@ function renderHome() {
   ).join("");
 
   const newest = LESSONS[LESSONS.length - 1];
-  const due = dueIds().length;
+  rebalanceReview();                     // also covers the app staying open past midnight
+  const rv = reviewSummary();
   const nl = nextLevel();
   const lessonProgress = LESSONS.map(l => {
     const cards = ALL_CARDS.filter(c => c.lessonId === l.id);
@@ -586,8 +678,8 @@ function renderHome() {
     <button type="button" class="card home-action" id="home-review">
       <span class="ha-emoji">🔁</span>
       <span class="ha-main"><span class="ha-title">Review</span>
-        <span class="subtle">${due ? `${due} item${due === 1 ? "" : "s"} to review today` : "All caught up ✨"}</span></span>
-      <span class="ha-go">${due ? "Start ▶" : ""}</span>
+        <span class="subtle" id="rv-sub">${rv.sub}</span></span>
+      <span class="ha-go" id="rv-go">${rv.go}</span>
     </button>
 
     <div class="card newest">
@@ -614,7 +706,7 @@ function renderHome() {
       <button class="tile" data-go="sentences"><div class="emoji">🗣️</div><div class="label">Sentences</div><div class="sub">translate phrases</div></button>
       <button class="tile" data-go="grammar"><div class="emoji">📖</div><div class="label">Grammar</div><div class="sub">learn &amp; practice</div></button>
       <button class="tile" data-go="test"><div class="emoji">📝</div><div class="label">Lesson test</div><div class="sub">10 mixed questions</div></button>
-      <button class="tile" data-go="review"><div class="emoji">🔁</div><div class="label">Review</div><div class="sub">${due ? due + " due today" : "all caught up"}</div></button>
+      <button class="tile" data-go="review"><div class="emoji">🔁</div><div class="label">Review</div><div class="sub" id="tile-rv-sub">${rv.tile}</div></button>
     </div>
 
     <h3 style="margin:18px 0 10px">🏅 Badges</h3>
@@ -628,6 +720,15 @@ function renderHome() {
         <div class="subtle" id="set-note"></div>
       </div>
       <button type="button" class="switch" id="set-celebrate" role="switch" aria-label="Celebrations" aria-checked="false"><span class="knob"></span></button>
+    </div>
+
+    <div class="card">
+      <div class="setting-title">🔁 Daily review goal</div>
+      <div class="subtle">How many items Review gives you each day. The rest waits in line, so it never piles up.</div>
+      <div class="seg" role="radiogroup" aria-label="Daily review goal">
+        ${REVIEW_GOALS.map(g => `<button type="button" class="seg-btn" role="radio" aria-checked="false" data-goal="${g}">${g}</button>`).join("")}
+      </div>
+      <div class="subtle" id="goal-note"></div>
     </div>
 
     <h3 style="margin:18px 0 4px">📚 Lessons</h3>
@@ -648,17 +749,57 @@ function renderHome() {
   };
   paintSwitch();
   sw.onclick = () => { setCelebrations(!celebrationsOn()); paintSwitch(); if (celebrationsOn()) celebrate(); };
+  const paintGoal = () => {
+    const g = reviewGoal();
+    screenEl().querySelectorAll(".seg-btn").forEach(b => {
+      const on = +b.dataset.goal === g;
+      b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
+    });
+    const s = reviewSummary();
+    $("#rv-sub").textContent = s.sub; $("#rv-go").textContent = s.go; $("#tile-rv-sub").textContent = s.tile;
+    $("#goal-note").textContent = `Goal: ${g} a day. Bigger goals clear a long backlog faster.`;
+  };
+  paintGoal();
+  screenEl().querySelectorAll(".seg-btn").forEach(b => b.onclick = () => {
+    const old = reviewGoal(), next = +b.dataset.goal;
+    setReviewGoal(next);
+    if (next > old) extraReviewIds(reviewRemaining());   // a bigger goal adds more to today's list right away
+    rebalanceReview();                                    // a smaller goal sends the extra items back to the waiting line
+    paintGoal();
+  });
   $("#newest-test").onclick = () => { setLesson(newest.id); go("test"); };
   $("#newest-cards").onclick = () => { setLesson(newest.id); go("flashcards"); };
 }
 
 // ---------- Flashcards ----------
-let fcPool = [], fcIndex = 0;
+let fcPool = [], fcIndex = 0, fcSessionGroups = [];
+// Which pile a card belongs to right now: never learned, due for review, or known.
+function fcGroupOf(c) {
+  if (!State.mastered.has(c.id)) return "new";
+  const r = State.review[c.id];
+  return r && r.d <= dayNumber() ? "due" : "known";
+}
+const FC_LABEL = { new: "🆕 New", due: "🔁 To review", known: "✅ Known" };
+const FC_NOTE = { new: "🆕 New words", due: "🔁 Now: words to review", known: "✅ Now: words you already know" };
+// New words first, then words due for review, then the rest. Each pile is shuffled.
+function orderFlashcards(cards) {
+  const g = { new: [], due: [], known: [] };
+  cards.forEach(c => g[fcGroupOf(c)].push(c));
+  return [...shuffle(g.new), ...shuffle(g.due), ...shuffle(g.known)];
+}
 function renderFlashcards() {
   screenEl().innerHTML = `<h2 class="screen-title">🃏 Flashcards</h2>` + lessonChips() + `<div id="fc-body"></div>`;
   bindChips();
-  fcPool = shuffle(cardsForLesson());
+  fcPool = orderFlashcards(cardsForLesson());
+  fcSessionGroups = fcPool.map(fcGroupOf);
   fcIndex = 0;
+  drawFlashcard();
+}
+// Move to another card; tell the player when the next pile starts.
+function fcMove(i) {
+  const was = fcSessionGroups[fcIndex];
+  fcIndex = i;
+  if (fcSessionGroups[fcIndex] !== was) toast(FC_NOTE[fcSessionGroups[fcIndex]]);
   drawFlashcard();
 }
 function drawFlashcard() {
@@ -666,7 +807,8 @@ function drawFlashcard() {
   if (!fcPool.length) { body.innerHTML = `<div class="card center subtle">No cards here yet.</div>`; return; }
   const c = fcPool[fcIndex];
   body.innerHTML = `
-    <div class="subtle center" style="margin-bottom:8px">${fcIndex + 1} / ${fcPool.length} ${State.mastered.has(c.id) ? "· ✅ mastered" : ""}</div>
+    <div class="fc-summary">${fcCounts()}</div>
+    <div class="subtle center" style="margin-bottom:8px">${fcIndex + 1} / ${fcPool.length} <span class="fc-pill fc-${fcGroupOf(c)}">${FC_LABEL[fcGroupOf(c)]}</span></div>
     <div class="flashcard" id="flip">
       <div class="flashcard-inner">
         <div class="flashcard-face">
@@ -692,16 +834,21 @@ function drawFlashcard() {
     const k = $("#fc-known");
     if (k.disabled && !k.dataset.used) { k.disabled = false; k.textContent = `I knew it! +${pointsFor(c.id)}`; }
   };
-  $("#fc-prev").onclick = () => { fcIndex = (fcIndex - 1 + fcPool.length) % fcPool.length; drawFlashcard(); };
-  $("#fc-next").onclick = () => { fcIndex = (fcIndex + 1) % fcPool.length; drawFlashcard(); };
+  $("#fc-prev").onclick = () => fcMove((fcIndex - 1 + fcPool.length) % fcPool.length);
+  $("#fc-next").onclick = () => fcMove((fcIndex + 1) % fcPool.length);
   $("#fc-known").onclick = () => {
     $("#fc-known").disabled = true;
     $("#fc-known").dataset.used = "1";
     const { pts } = award(c.id);
     floatPoints($("#fc-known"), pts);
-    if (fcIndex < fcPool.length - 1) fcIndex++;
-    drawFlashcard();
+    fcMove(fcIndex < fcPool.length - 1 ? fcIndex + 1 : fcIndex);
   };
+}
+// "🆕 12 new · 🔁 8 to review · ✅ 16 known" — counted from the current state, so it shrinks as you learn.
+function fcCounts() {
+  const n = { new: 0, due: 0, known: 0 };
+  fcPool.forEach(c => n[fcGroupOf(c)]++);
+  return [n.new && `🆕 ${n.new} new`, n.due && `🔁 ${n.due} to review`, n.known && `✅ ${n.known} known`].filter(Boolean).join(" · ") || "&nbsp;";
 }
 
 // ---------- Quiz (multiple choice) ----------
@@ -1217,11 +1364,12 @@ function drawRoundSummary() {
         `<div class="missed-row"><div>${m.prompt}</div><div class="subtle">→ ${m.answer}</div></div>`).join("")}
        <div class="subtle mt">These are now in your 🔁 Review.</div></div>`
     : "";
-  const due = dueIds().length;
+  const left = todaysBatch().length, doneN = reviewDoneToday(), goalN = reviewGoal();
   const again = round.kind === "test"
     ? `<button class="btn-primary" id="r-again">📝 New test</button>`
-    : (due ? `<button class="btn-primary" id="r-again">🔁 Next review round (${due} left)</button>`
-           : `<div class="card center subtle">All caught up for today ✨</div>`);
+    : (left ? `<button class="btn-primary" id="r-again">🔁 Next review round (${left} left today)</button>`
+            : `<div class="card center subtle">${doneN >= goalN ? `Daily goal done 🎉 (${doneN}/${goalN})` : "All caught up for today ✨"}</div>
+               <button class="btn-ghost" id="r-more">➕ Review 10 more</button>`);
   body.innerHTML = `
     <div class="card center">
       <div style="font-size:52px">${emoji}</div>
@@ -1235,7 +1383,9 @@ function drawRoundSummary() {
       <button class="btn-ghost" id="r-home">🏠 Home</button>
     </div>`;
   const againBtn = $("#r-again");
-  if (againBtn) againBtn.onclick = () => round.kind === "test" ? startRound("test", testIds()) : startRound("review", dueIds().slice(0, 15));
+  if (againBtn) againBtn.onclick = () => round.kind === "test" ? startRound("test", testIds()) : startRound("review", todaysBatch().slice(0, ROUND_SIZE));
+  const moreBtn = $("#r-more");
+  if (moreBtn) moreBtn.onclick = reviewMore;
   const rv = $("#r-review"); if (rv) rv.onclick = () => go("review");
   $("#r-home").onclick = () => go("home");
 }
@@ -1247,23 +1397,42 @@ function renderTest() {
   startRound("test", testIds());
 }
 
+// "Review 10 more" (after the daily goal, or when nothing is due)
+function reviewMore() {
+  const ids = extraReviewIds(10);
+  if (ids.length) startRound("review", ids); else drawReviewDone();
+}
+
 function renderReview() {
   screenEl().innerHTML = titleWithBack("🔁 Review") + `<div id="round-body"></div>`;
-  const ids = dueIds();
-  if (ids.length) { startRound("review", ids.slice(0, 15)); return; }
+  rebalanceReview();
+  const ids = todaysBatch();
+  if (ids.length) { startRound("review", ids.slice(0, ROUND_SIZE)); return; }
   round = null;
-  const today = dayNumber();
+  drawReviewDone();
+}
+
+// Shown when there is nothing (more) to ask today: either the daily goal is done, or everything is caught up.
+function drawReviewDone() {
+  const body = $("#round-body"); if (!body) return;
+  const goal = reviewGoal(), done = reviewDoneToday(), goalDone = done >= goal, today = dayNumber();
   const future = Object.entries(State.review).filter(([id]) => ITEM_BY_ID.has(id)).map(([, r]) => r.d).filter(d => d > today);
   const next = future.length ? Math.min(...future) - today : null;
-  $("#round-body").innerHTML = `
+  const anyScheduled = Object.keys(State.review).some(id => ITEM_BY_ID.has(id));
+  const nextText = next == null ? "Answer some questions in any activity and they'll start appearing here."
+    : `Next review ${next === 1 ? "tomorrow" : "in " + next + " days"}.`;
+  body.innerHTML = `
     <div class="card center">
-      <div style="font-size:52px">✨</div>
-      <h2 style="margin:8px 0">All caught up!</h2>
-      <p class="subtle">${next == null ? "Answer some questions in any activity and they'll start appearing here."
-        : `Next review ${next === 1 ? "tomorrow" : "in " + next + " days"}.`}</p>
-      <p class="subtle mt">Words come back after 1, 3, 7, 14 and 30 days — and mistakes come back right away.</p>
+      <div style="font-size:52px">${goalDone ? "🎉" : "✨"}</div>
+      <h2 style="margin:8px 0">${goalDone ? "Daily goal done!" : "All caught up!"}</h2>
+      <p class="subtle">${goalDone ? `${done} reviewed today (goal ${goal}). More are waiting in line for the coming days.` : nextText}</p>
+      <p class="subtle mt">Words come back after 1, 3, 7, 14, 30, 60 and 120 days, and mistakes come back first. Change your daily goal in ⚙️ Settings on Home.</p>
     </div>
-    <div class="round-actions"><button class="btn-primary" id="r-home">🏠 Home</button></div>`;
+    <div class="round-actions">
+      ${anyScheduled ? `<button class="btn-primary" id="r-more">➕ Review 10 more</button>` : ""}
+      <button class="${anyScheduled ? "btn-ghost" : "btn-primary"}" id="r-home">🏠 Home</button>
+    </div>`;
+  const more = $("#r-more"); if (more) more.onclick = reviewMore;
   $("#r-home").onclick = () => go("home");
 }
 
@@ -1439,6 +1608,7 @@ async function startApp() {
   localStorage.setItem("cz_name", State.name); // saved spelling (e.g. "goksu" → "Goksu")
   updateTopbar();
   initMilestones();
+  rebalanceReview();
   document.querySelectorAll(".tab").forEach(t => t.onclick = () => go(t.dataset.screen));
   go("home");
 }
